@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name           豆瓣电影增强助手 2.0（精简版）
 // @namespace      https://github.com/acesaint/douban-movie-enhancer-lite
-// @version        2.0.0
+// @version        2.0.1
 // @description    豆瓣影片页显示 MDBList 评分、Jellyfin 媒体库命中、国外 PT 与字幕搜索。仅四条任务链，原生 DOM。
 // @author         gawain（原作）/ acesaint（精简重构）
 // @license        Zlib/Libpng License
@@ -123,22 +123,31 @@ const mapLimit=async(items,limit,worker)=>{const list=Array.isArray(items)?items
 const abortAll=()=>[...active].forEach(e=>e.abort());
 return{TTL,request,cachedRequest,cacheGet,cacheSet,mapLimit,abortAll,classify,safeUrl,stats:()=>({...counter,cacheSize:cache.size,inflight:inflight.size})};
 })();
-/* IDENTITY */
+/* IDENTITY：h1 切成「中文段 / 外文段」再剥季标；纯日文标题沿用页标题首词法。 */
 const IDENTITY=(()=>{
 const txt=n=>String((n&&n.textContent)||'').trim();
+const CN={'零':0,'一':1,'二':2,'两':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9};
+const cn2num=(s)=>{const t=String(s||'').replace(/\s/g,'');if(/^\d+$/.test(t))return Number(t);if(t==='十')return 10;if(t.length===1)return CN[t]||0;if(t[0]==='十')return 10+(CN[t[1]]||0);const a=t.indexOf('十');return a>0?(CN[t[0]]||0)*10+(CN[t[a+1]]||0):0;};
+const strip=(s)=>String(s||'').replace(/第\s*[一二三四五六七八九十百零\d]+\s*季/g,' ').replace(/season\s*\d+/gi,' ').replace(/\bS\d{1,2}\b/gi,' ').replace(/\s{2,}/g,' ').trim();
 const parse=(d)=>{
 if(!d||typeof d.querySelector!=='function')return null;
 const idMatch=((typeof location!=='undefined'&&location.pathname)||'').match(/\/subject\/(\d+)/);
 if(!idMatch)return null;
 const titleNode=d.querySelector('#content > h1 > span[property="v:itemreviewed"]')||d.querySelector('h1 span[property="v:itemreviewed"]');
 const yearNode=d.querySelector('#content > h1 > span.year')||d.querySelector('h1 span.year');
-const infoText=txt(d.querySelector('#info'));
-const label=txt(titleNode)||String(d.title||'').replace(/\(豆瓣\)/,'').trim();
-const titleZh=String(d.title||'').replace(/\(豆瓣\)/,'').trim().split(/\s+/)[0]||label.split(/\s+/)[0]||'';
-const aka=((infoText.match(/又名:\s*([^\n]+)/)||[])[1]||'').split('/').map(s=>s.trim()).filter(Boolean);
-return{doubanId:idMatch[1],imdbId:((infoText.match(/IMDb:\s*(tt\d+)/i)||[])[1]||''),titleLatin:label.replace(titleZh,'').trim()||titleZh,titleZh,aka,year:(txt(yearNode).match(/\d{4}/)||[''])[0],mediaType:/集数/.test(infoText)?'show':'movie',label};
+const infoText=txt(d.querySelector('#info')),docTitle=String(d.title||'').replace(/\(豆瓣\)/,'').trim();
+const label=txt(titleNode)||docTitle;
+let zhFull='',laFull='';
+if(/[A-Za-z]/.test(label)){const i=label.search(/[A-Za-z]/);zhFull=label.slice(0,i).trim();laFull=label.slice(i).trim();}
+else if(/[\u3040-\u30ff\uac00-\ud7af]/.test(label)){const t=docTitle.split(/\s+/)[0]||'';zhFull=t;laFull=label.replace(t,'').trim();}
+else zhFull=label.trim();
+const sm=(label.match(/第\s*([一二三四五六七八九十百零\d]+)\s*季/)||label.match(/season\s*(\d+)/i)||label.match(/\bS(\d{1,2})\b/i)||[])[1]||'';
+const season=sm?cn2num(sm):0;
+const aka=(((infoText.match(/(?:又名|原名):\s*([^\n]+)/)||[])[1]||'').split(/IMDb:|imdb:/)[0]).split('/').map(t=>t.trim()).filter(Boolean);
+const titleZh=strip(zhFull)||zhFull||label;
+return{doubanId:idMatch[1],imdbId:((infoText.match(/IMDb:\s*(tt\d+)/i)||[])[1]||''),titleZh,titleLatin:strip(laFull)||titleZh,titleZhFull:zhFull||titleZh,titleLatinFull:laFull,aka,season,isSeason:!!(season||/季数/.test(infoText)),year:(txt(yearNode).match(/\d{4}/)||[''])[0],mediaType:/集数|季数/.test(infoText)?'show':'movie',label};
 };
-return{parse};
+return{parse,cn2num,strip};
 })();
 /* UI */
 const UI=(()=>{
@@ -284,44 +293,56 @@ return apply(out);
 };
 return{run};
 })();
-/* MEDIA：仅 Jellyfin ≤2 请求 */
+/* MEDIA（仅 Jellyfin）：季页可命中整剧；≤4 次查询，失败后按 IMDb 全库扫描兜底。 */
 const MEDIA=(()=>{
-const TIMEOUT=6000,DEADLINE=10000;
+const TIMEOUT=6000,DEADLINE=12000,SCAN_CAP=3000;
 const baseOf=(u)=>String(u||'').trim().replace(/\/+$/,'').replace(/\/web$/,'').replace(/\/+$/,'');
 const norm=(v)=>String(v||'').replace(/&/g,'and').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g,'');
 const imdbOf=(item)=>{const p=(item&&(item.ProviderIds||item.providerIds))||{},v=String(p.Imdb||p.IMDB||p.imdb||'').trim().toLowerCase();return /^tt\d+$/.test(v)?v:(/^\d+$/.test(v)?`tt${v}`:'');};
 const titleOf=(i)=>String((i&&(i.Name||i.OriginalTitle))||'').trim();
 const itemsOf=(data)=>(data&&data.Items)||[];
-const termOf=(film)=>film.titleLatin&&/[a-z]/i.test(film.titleLatin)?film.titleLatin:(film.titleZh||film.titleLatin||'');
+const termOf=(film)=>film.titleLatin&&/[a-z]/i.test(film.titleLatin)?film.titleLatin:(film.titleZh||'');
 const searchUrl=(base,term)=>`${base}/web/#/search?query=${encodeURIComponent(term||'')}`;
-/* 该服务端实测：query api_key 与 X-Emby-Token 均 401，仅标准 Authorization 头有效；三头同发兼容标准 Jellyfin。 */
-const authHeaders=(key)=>({Authorization:`MediaBrowser Client="DME2", Device="Brave", DeviceId="dme2-web", Version="2.0.0", Token="${key}"`,'X-Emby-Token':key,'X-MediaBrowser-Token':key,Accept:'application/json'});
+/* 实测：仅 Authorization 头有效；三头同发兼容标准 Jellyfin。 */
+const authHeaders=(key)=>({Authorization:`MediaBrowser Client="DME2", Device="Brave", DeviceId="dme2-web", Version="2.0.1", Token="${key}"`,'X-Emby-Token':key,'X-MediaBrowser-Token':key,Accept:'application/json'});
 const itemUrl=(base,item)=>{const id=encodeURIComponent((item&&item.Id)||''),sid=encodeURIComponent((item&&item.ServerId)||'');return id?`${base}/web/#/details?id=${id}${sid?`&serverId=${sid}`:''}`:'';};
+/* 打分：IMDb 精确 100 / 标题全等 40 / 标题包含 20 / 同年 8 / 差一年 4 / 季页命中整剧 6。电影与非季页仍要求 IMDb 精确。 */
 const pickBest=(items,film)=>{
-const list=Array.isArray(items)?items:[];if(!list.length)return null;
-const imdb=film.imdbId,names=[film.titleLatin,film.titleZh,...(film.aka||[])].map(norm).filter(Boolean);
-const exact=imdb?list.filter(i=>imdbOf(i)===imdb):list,pool=exact.length?exact:(imdb?[]:list);
-if(!pool.length)return null;
-const score=i=>{const n=norm(titleOf(i)),y=String(i.ProductionYear||i.year||'').trim();let s=0;if(imdb&&imdbOf(i)===imdb)s+=100;if(names.some(t=>n&&(n===t||n.includes(t)||t.includes(n))))s+=20;if(film.year&&y&&y===film.year)s+=5;return s;};
-let best=null;for(const i of pool){const s=score(i);if(!best||s>best.s)best={i,s};}
-return best&&best.s>=20?best.i:null;
+const list=Array.isArray(items)?items:[],imdb=film.imdbId,year=Number(film.year)||0;
+if(!list.length)return null;
+const names=[film.titleLatin,film.titleZh,...(film.aka||[])].map(norm).filter((v,i,a)=>v&&a.indexOf(v)===i);
+const score=i=>{const n=norm(titleOf(i)),y=Number(i.ProductionYear||i.year)||0;let s=0;
+ if(film.isSeason&&year&&y>year+2)return -1;   /* 晚于本季首播两年的剧不可能是同一部（排除重启版） */
+ if(imdb&&imdbOf(i)===imdb)s+=100;
+ if(names.some(t=>n&&n===t))s+=40;else if(names.some(t=>n&&(n.indexOf(t)>=0||t.indexOf(n)>=0)))s+=20;
+ if(year&&y===year)s+=8;else if(year&&y&&Math.abs(y-year)<=1)s+=4;
+ if(film.isSeason&&String(i.Type||'')==='Series')s+=6;
+ return s;};
+let best=null;for(const i of list){const s=score(i);if(!best||s>best.s)best={i,s};}
+if(!best||best.s<20)return null;
+if(imdb&&imdbOf(best.i)!==imdb&&!film.isSeason)return null;
+return best.i;
 };
-/* 顺序：英文名 → IMDb（标准 Jellyfin 精确命中）→ 中文/又名（部分服务端忽略 AnyProviderIdEquals，靠它兜底）。 */
+/* 顺序：英文基础名 → IMDb（标准 Jellyfin 精确命中）→ 中文基础名 → 又名。季标已剥，故「NYPD Blue」不会变成「…Season 12」。 */
 const queries=(film)=>{
-const term=termOf(film),alt=[film.titleZh,film.titleLatin,...(film.aka||[])].find((t,i,a)=>t&&t!==term&&a.indexOf(t)===i)||'';
-const qs=[{kind:'term',v:term}];
+const la=/[a-z]/i.test(film.titleLatin||'')?film.titleLatin:'',qs=[];
+const add=(v)=>{if(v&&!qs.some(q=>q.v===v))qs.push({kind:'term',v});};
+add(la||film.titleZh);
 if(film.imdbId)qs.push({kind:'imdb',v:film.imdbId});
-if(alt)qs.push({kind:'term',v:alt});
-return qs.filter(q=>q.v);
+add(film.titleZh);
+(film.aka||[]).slice(0,1).forEach(add);
+return qs;
 };
 const requestUrl=(base,key,q)=>{
 const fields=encodeURIComponent('ProviderIds,ProductionYear,OriginalTitle,Path,MediaSources,ServerId');
 const params=`Recursive=true&IncludeItemTypes=Movie,Series&Limit=24&Fields=${fields}&api_key=${encodeURIComponent(key)}`;
 return`${base}/Items?${params}&${q.kind==='imdb'?`AnyProviderIdEquals=${encodeURIComponent(`imdb.${q.v}`)}`:`SearchTerm=${encodeURIComponent(q.v)}`}`;
 };
+const listUrl=(base,key,limit)=>`${base}/Items?Recursive=true&IncludeItemTypes=Movie,Series&Limit=${limit}&EnableImages=false${limit?`&Fields=${encodeURIComponent('ProviderIds,ProductionYear')}`:''}&api_key=${encodeURIComponent(key)}`;
+const seasonUrl=(base,key,id)=>`${base}/Shows/${encodeURIComponent(id)}/Seasons?Fields=IndexNumber&api_key=${encodeURIComponent(key)}`;
 const run=async(film,cfg)=>{
-const c=cfg.media.jellyfin,base=baseOf(c.base_url),key=String(c.api_key||'').trim(),term=termOf(film),fallback=searchUrl(base,term),end=Date.now()+DEADLINE;
-let hit=null,lastState='';
+const c=cfg.media.jellyfin,base=baseOf(c.base_url),key=String(c.api_key||'').trim(),fallback=searchUrl(base,termOf(film)),end=Date.now()+DEADLINE;
+let hit=null,lastState='',best=null;
 if(!c.enabled||!base||!key)hit={found:false,state:'none',label:'未配置',itemName:'',jumpUrl:fallback,title:'未配置 Jellyfin 地址或 API Key'};
 else{
 const headers=authHeaders(key),fp=String(key).slice(-4);
@@ -329,9 +350,33 @@ for(const q of queries(film)){
  if(Date.now()>end){lastState='timeout';break;}
  const res=await CORE.cachedRequest({url:requestUrl(base,key,q),headers,json:true,timeout:TIMEOUT,deadline:end,isEmpty:d=>!itemsOf(d).length},'media',`jf|${base}|${q.kind}|${q.v}|${fp}`,CORE.TTL.hit);
  if(res.state!=='ok'){lastState=res.status===401?'unauthorized':res.state;continue;}
- const best=pickBest(itemsOf(res.data),film);
- if(best){const path=best.Path||(best.MediaSources&&best.MediaSources[0]&&best.MediaSources[0].Path)||'',name=(String(path).replace(/\\/g,'/').split('/').pop()||'')||titleOf(best);
-  hit={found:true,state:'found',label:'已入库',itemName:name,title:titleOf(best),jumpUrl:itemUrl(base,best)};break;}
+ best=pickBest(itemsOf(res.data),film);
+ if(best)break;
+}
+/* 兜底：先摸库容量，小库才拉全量清单（服务端忽略 AnyProviderIdEquals 时的唯一可靠路径）。 */
+if(!best&&film.imdbId&&Date.now()<end&&lastState!=='unauthorized'&&lastState!=='blocked'){
+ const cnt=await CORE.cachedRequest({url:listUrl(base,key,0),headers,json:true,timeout:TIMEOUT,deadline:end},'media',`jfcount|${base}|${fp}`,CORE.TTL.negative);
+ if(cnt.state==='ok'&&(Number(cnt.data.TotalRecordCount)||0)<=SCAN_CAP){
+  const scan=await CORE.cachedRequest({url:listUrl(base,key,SCAN_CAP),headers,json:true,timeout:8000,deadline:end,isEmpty:d=>!itemsOf(d).length},'media',`jfscan|${base}|${fp}`,CORE.TTL.hit);
+  if(scan.state==='ok'){const all=itemsOf(scan.data);
+   /* 季页 IMDb 是季级的，与整剧不同；未中时按标题在清单里找。 */
+   best=all.filter(i=>imdbOf(i)===film.imdbId)[0]||pickBest(all,film);}
+ }
+}
+if(best){
+const isSeries=String(best.Type||'')==='Series';
+let url=itemUrl(base,best),label='已入库';
+if(isSeries&&film.isSeason){
+ label='已入库（整剧）';
+ if(film.season>0){
+  const sr=await CORE.cachedRequest({url:seasonUrl(base,key,best.Id),headers,json:true,timeout:TIMEOUT,deadline:end},'media',`jfseason|${base}|${best.Id}|${film.season}|${fp}`,CORE.TTL.hit);
+  const seasons=(sr.state==='ok'&&sr.data&&Array.isArray(sr.data.Items))?sr.data.Items:[];
+  const t=seasons.filter(s=>Number(s.IndexNumber)===Number(film.season))[0];
+  if(t){url=itemUrl(base,Object.assign({},t,{ServerId:t.ServerId||best.ServerId}));label=`已入库（第${film.season}季）`;}
+ }
+}
+const path=best.Path||(best.MediaSources&&best.MediaSources[0]&&best.MediaSources[0].Path)||'',name=(String(path).replace(/\\/g,'/').split('/').pop()||'')||titleOf(best);
+hit={found:true,state:'found',label,itemName:name,title:titleOf(best),jumpUrl:url};
 }
 }
 if(!hit){const state=lastState||'none';hit={found:false,state,label:state==='none'?'未入库':'Jellyfin',itemName:'',jumpUrl:fallback,title:state==='none'?'Jellyfin 未找到匹配条目':state==='unauthorized'?'API Key 无效（401），请在设置中重新生成':`Jellyfin 请求${state}`};}
@@ -501,7 +546,7 @@ const cfg=CONFIG.load(),film=IDENTITY.parse(typeof document!=='undefined'?docume
 let subsRunning=false,subsPromise=Promise.resolve({});
 const elapsed={};
 const perf=()=>{const s=CORE.stats(),o={totalMs:Date.now()-T0,chainMs:{...elapsed},requests:s.requests,cacheHits:s.cacheHits,dedupHits:s.dedupHits,hosts:s.hosts,subsRunning};try{console.table(o.hosts);}catch(e){}log('perf',o);return o;};
-const api={version:'2.0.0',stage:9,CONFIG,CORE,IDENTITY,UI,RATINGS,MEDIA,PT,SUBS,SETTINGS,PT_SITES,SUB_SITES,perf,getConfig:CONFIG.get,openSettings:SETTINGS.open,stats:CORE.stats};
+const api={version:'2.0.1',stage:9,CONFIG,CORE,IDENTITY,UI,RATINGS,MEDIA,PT,SUBS,SETTINGS,PT_SITES,SUB_SITES,perf,getConfig:CONFIG.get,openSettings:SETTINGS.open,stats:CORE.stats};
 if(!film){log('not a movie subject page, idle');if(typeof window!=='undefined')window.__DME2__=Object.assign(api,{film:null,idle:true});return;}
 UI.mount();UI.initFilm(film,cfg);UI.onSettings(()=>SETTINGS.open());
 const stamp=(n,p)=>{p.then(()=>{elapsed[n]=Date.now()-T0;},()=>{elapsed[n]=Date.now()-T0;});return p;};
